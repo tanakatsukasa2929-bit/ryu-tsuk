@@ -1,0 +1,971 @@
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Platformer Game - Dynamic Speed & Air Obstacles with BGM</title>
+    <style>
+        body { margin: 0; overflow: hidden; display: flex; justify-content: center; align-items: center; height: 100vh; background-color: #f0f0f0; }
+        canvas { border: 2px solid #333; background-color: #eee; }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas" width="800" height="450"></canvas>
+
+<script>
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // ゲーム設定
+    const gravity = 0.5 * 1.3 * 0.9; // Gravity adjusted by 0.9
+    let score = 0;
+    let lives = 3; // 新しいグローバル変数: ライフを3で初期化
+    let highScore = 0; // Initialize high score
+    let lastCoinTime = 0;
+    const coinSpawnInterval = 2000;
+    let gameOver = false;
+    let gameCleared = false;
+    let lastObstacleTime = 0;
+    const obstacleSpawnInterval = 2500;
+    let paused = false;
+
+    // 新しいゲーム状態変数
+    let gameState = "start_screen"; // "start_screen", "playing", "paused", "gameOver", "gameCleared"
+
+    // 時間制限
+    const timeLimit = 2 * 60; // 2分 (秒)
+    let timeLeft = timeLimit;
+    let lastTimeUpdate = performance.now();
+
+    // 画面揺れエフェクト変数
+    let screenShakeDuration = 0;
+    let screenShakeMagnitude = 0;
+    let currentScreenShakeTime = null;
+
+    // 一時停止ボタンのプロパティを定義
+    const pauseButton = { x: canvas.width - 80 - 10, y: canvas.height - 40 - 10, width: 80, height: 40 };
+
+    // スコアによるゲーム速度調整
+    let lastSpeedIncreaseScore = 0;
+    const speedIncreaseThreshold = 2000; // 2000コインごとに速度アップ
+    const speedIncreaseFactor = 1.05; // 速度増加倍率
+
+    // サウンドエフェクト
+    const coinSound = new Audio('https://www.soundjay.com/misc/sounds/small-bell-ringing-01.3.mp3');
+    coinSound.volume = 0.5;
+    // BGMの追加
+    const backgroundMusic = new Audio('https://www.soundjay.com/buttons/light-switch-01.3.mp3'); // Replaced with a lighter sound
+    backgroundMusic.loop = true;
+    backgroundMusic.volume = 0.3;
+    // ゲームクリア・ゲームオーバーサウンドの追加
+    const gameClearSound = new Audio('https://www.soundjay.com/misc/sounds/harp-glissando-01.3.mp3'); // 例: パンパカパーン
+    gameClearSound.volume = 0.5;
+    const gameOverSound = new Audio('https://www.soundjay.com/misc/sounds/fail-trombone-01.3.mp3'); // 例: ぼよよーん
+    gameOverSound.volume = 0.5;
+    // Jump sound effect
+    const jumpSound = new Audio('https://www.soundjay.com/mechanical/sounds/boing-01.3.mp3'); // New jump sound
+    jumpSound.volume = 0.5;
+    // Star Coin Sound effect
+    const starCoinSound = new Audio('https://www.soundjay.com/buttons/button-10.3.mp3'); // Star coin collection sound
+    starCoinSound.volume = 0.5;
+
+    // Power-up state variables
+    let isPoweredUp = false;
+    let powerUpEndTime = 0;
+    let lastStarCoinSpawnTime = 0; // New variable for star coin spawning
+
+
+    // プレイヤーの画像とアニメーション設定
+    const playerImage = new Image();
+    playerImage.src = 'https://opengameart.org/sites/default/files/Run%20%281%29.png';
+    let imageLoaded = false;
+    playerImage.onload = () => {
+        imageLoaded = true;
+        console.log('Player image loaded.');
+    };
+
+    // プレイヤーオブジェクトの定義
+    let player = {
+        x: canvas.width / 4,
+        y: canvas.height - 100 - 50,
+        width: 30,
+        height: 50,
+        color: "blue",
+        initialSpeed: 3,
+        speed: 3,
+        dx: 0,
+        jumpForce: (10 * 1.5) * 1.3 * 0.9, // Jump force adjusted by 0.9
+        velocityY: 0,
+        isOnGround: false,
+        jumpCount: 0,
+        maxJumps: 2,
+        spriteSheet: playerImage,
+        frameWidth: 29,
+        frameHeight: 46,
+        animationFrames: 8,
+        currentFrame: 0,
+        frameRate: 5,
+        frameTimer: 0
+    };
+
+    // コインの種類とプロパティ (合計確率を100%に調整)
+    const coinTypes = [
+        { color: "gold", radius: 10, value: 100, probability: 0.70, minClusterSize: 30, maxClusterSize: 100 },
+        { color: "red", radius: 10, value: 200, probability: 0.25, minClusterSize: 20, maxClusterSize: 50 }
+        // Blue coins (star coins) will be spawned separately
+    ];
+
+    // 障害物の種類とプロパティ
+    const obstacleTypes = [
+        { type: "ground", color: "red", isPlatform: false, probability: 0.6 },
+        { type: "air", color: "red", isPlatform: true, probability: 0.2 },
+        { type: "triangle", color: "silver", isPlatform: false, probability: 0.2 } // 新しい三角ブロックを追加
+    ];
+
+    // コイン配列
+    let coins = [];
+
+    // 障害物配列
+    let obstacles = [];
+
+    // アクティブなコインエフェクトの配列
+    let activeCoinEffects = [];
+
+    // キーボード入力の検出
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            if (gameState === "start_screen") {
+                gameState = "playing";
+                backgroundMusic.play().catch(e => console.log("BGM playback prevented:", e));
+                return;
+            }
+            if (gameState === "playing") {
+                paused = !paused;
+                if (paused) {
+                    backgroundMusic.pause();
+                } else {
+                    backgroundMusic.play().catch(e => console.log("BGM playback prevented:", e));
+                }
+                return;
+            }
+        }
+
+        if ((gameState === "gameOver" || gameState === "gameCleared") && (e.key === " " || e.key === "Enter")) {
+            resetGame();
+            return;
+        }
+        if (gameState !== "playing" || paused) return; // プレイ中または一時停止中でなければプレイヤー操作を無効化
+
+        if (e.key === " " && player.jumpCount < player.maxJumps) {
+            player.velocityY = -player.jumpForce;
+            jumpSound.currentTime = 0; jumpSound.play(); // Play jump sound
+            player.isOnGround = false;
+            player.jumpCount++;
+        }
+    });
+
+    // タッチ入力の検出
+    document.addEventListener('touchstart', (e) => {
+        e.preventDefault(); // デフォルトのスクロール動作などを防ぐ
+
+        // Game Restart Logic for touch
+        if (gameState === "gameOver" || gameState === "gameCleared") {
+            resetGame();
+            return;
+        }
+
+        // 一時停止ボタンの領域内かチェック
+        const touchX = e.touches[0].clientX;
+        const touchY = e.touches[0].clientY;
+
+        // Canvasのオフsetを取得
+        const rect = canvas.getBoundingClientRect();
+        const canvasX = touchX - rect.left;
+        const canvasY = touchY - rect.top;
+
+        if (gameState === "playing" && canvasX > pauseButton.x && canvasX < pauseButton.x + pauseButton.width &&
+            canvasY > pauseButton.y && canvasY < pauseButton.y + pauseButton.height) {
+            // ポーズボタンがタップされた場合
+            paused = !paused;
+            if (paused) {
+                backgroundMusic.pause();
+            } else {
+                backgroundMusic.play().catch(e => console.log("BGM playback prevented:", e));
+            }
+            return; // ボタンタップ処理が終わったら以降の処理はしない
+        }
+
+        if (gameState === "start_screen") {
+            gameState = "playing";
+            backgroundMusic.play().catch(e => console.log("BGM playback prevented:", e));
+            return;
+        }
+
+        if (gameState === "playing" && !paused) {
+            // ジャンプ処理 (SPACEキーと同じ)
+            if (player.jumpCount < player.maxJumps) {
+                player.velocityY = -player.jumpForce;
+                jumpSound.currentTime = 0; jumpSound.play(); // Play jump sound
+                player.isOnGround = false;
+                player.jumpCount++;
+            }
+        }
+    });
+
+    // クリックイベントリスナーを追加（一時停止ボタン用）
+    document.addEventListener('click', (e) => {
+        // ゲームがプレイ中かつポーズ中でない場合のみクリックを処理
+        if (gameState === "playing") {
+            const clickX = e.clientX;
+            const clickY = e.clientY;
+
+            // Canvasのオフセットを取得
+            const rect = canvas.getBoundingClientRect();
+            const canvasX = clickX - rect.left;
+            const canvasY = clickY - rect.top; // Corrected: Use clickY for canvasY calculation
+
+            // クリックされた座標が一時停止ボタンの領域内にあるか判定
+            if (canvasX > pauseButton.x && canvasX < pauseButton.x + pauseButton.width &&
+                canvasY > pauseButton.y && canvasY < pauseButton.y + pauseButton.height) {
+                // ポーズボタンがクリックされた場合
+                paused = !paused;
+                if (paused) {
+                    backgroundMusic.pause();
+                } else {
+                    backgroundMusic.play().catch(e => console.log("BGM playback prevented:", e));
+                }
+            }
+        }
+    });
+
+    // ハイスコアをロードする関数
+    function loadHighScore() {
+        const storedHighScore = localStorage.getItem('platformerHighScore');
+        return storedHighScore ? parseInt(storedHighScore) : 0;
+    }
+
+    // ハイスコアを保存する関数
+    function saveHighScore(currentScore) {
+        if (currentScore > highScore) {
+            highScore = currentScore;
+            localStorage.setItem('platformerHighScore', highScore.toString());
+        }
+    }
+
+    // ゲーム開始時にハイスコアをロード
+    highScore = loadHighScore();
+
+    // 円と四角形の衝突検出関数
+    function checkCircleCollision(circle1, circle2) {
+        const dx = circle1.x - circle2.x;
+        const dy = circle1.y - circle2.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        return distance < circle1.radius + circle2.radius;
+    }
+
+    // 四角形同士の衝突検出関数
+    function checkRectCollision(rect1, rect2) {
+        return rect1.x < rect2.x + rect2.width &&
+               rect1.x + rect1.width > rect2.x &&
+               rect1.y < rect2.y + rect2.height &&
+               rect1.y + rect1.height > rect2.y;
+    }
+
+    // 点が三角形の内側にあるかチェックする関数 (重心座標系を使用)
+    function isPointInTriangle(px, py, v1x, v1y, v2x, v2y, v3x, v3y) {
+        // 面積ベースの衝突判定（クロス積を使用）
+        // 計算は (p - v1) x (v2 - v1) の符号をチェックする
+        function sign(p1x, p1y, p2x, p2y, p3x, p3y) {
+            return (p1x - p3x) * (p2y - p3y) - (p2x - p3x) * (p1y - p3y);
+        }
+
+        const s1 = sign(px, py, v1x, v1y, v2x, v2y);
+        const s2 = sign(px, py, v2x, v2y, v3x, v3y);
+        const s3 = sign(px, py, v3x, v3y, v1x, v1y);
+
+        // 全ての符号が同じ（または0を含む）であれば点Pは三角形の内側にある
+        return (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0);
+    }
+
+    // ゲームリセット関数
+    function resetGame() {
+        player.x = canvas.width / 4;
+        player.y = canvas.height - 100 - 50;
+        player.dx = 0;
+        player.velocityY = 0;
+        player.isOnGround = false;
+        player.jumpCount = 0;
+        player.currentFrame = 0;
+        player.frameTimer = 0;
+        player.speed = player.initialSpeed;
+        score = 0;
+        lives = 3; // ライフをリセット
+        lastSpeedIncreaseScore = 0;
+        coins = [];
+        obstacles = [];
+        activeCoinEffects = [];
+        gameOver = false;
+        gameCleared = false;
+        paused = false; // paused変数をリセット
+        gameState = "start_screen"; // リセット時にゲーム状態を開始画面に戻す
+        lastCoinTime = performance.now();
+        lastObstacleTime = performance.now();
+        lastStarCoinSpawnTime = performance.now(); // Reset star coin spawn timer
+        timeLeft = timeLimit; // 制限時間もリセット
+        lastTimeUpdate = performance.now(); // 時間更新の基準もリセット
+        screenShakeDuration = 0;
+        screenShakeMagnitude = 0;
+        currentScreenShakeTime = null;
+        isPoweredUp = false; // Reset power-up state
+        powerUpEndTime = 0; // Reset power-up timer
+        backgroundMusic.pause(); // BGMはスタート画面からEnterで再生されるようにするため停止
+        backgroundMusic.currentTime = 0; // BGMを最初から再生できるようにリセット
+        gameClearSound.pause(); // ゲームクリアサウンドを停止
+        gameClearSound.currentTime = 0; // ゲームクリアサウンドをリセット
+        gameOverSound.pause(); // ゲームオーバーサウンドを停止
+        gameOverSound.currentTime = 0; // ゲームオーバーサウンドをリセット
+        highScore = loadHighScore(); // Load high score again on reset
+    }
+
+    // 複雑な形状のコインクラスターを生成するヘルパー関数
+    function generateComplexCoinCluster(shapeType, clusterBaseX, clusterBaseY, coinRadius, numCoins, typeColor, typeValue, rowSpacing, colSpacing) {
+        let generatedCoins = [];
+        const maxCols = 10; // 最大列数、形状に応じて調整
+
+        switch (shapeType) {
+            case "grid":
+                for (let i = 0; i < numCoins; i++) {
+                    const offsetX = (i % maxCols) * colSpacing;
+                    const offsetY = Math.floor(i / maxCols) * rowSpacing;
+                    generatedCoins.push({
+                        x: clusterBaseX + offsetX,
+                        y: clusterBaseY + offsetY,
+                        radius: coinRadius,
+                        color: typeColor,
+                        value: typeValue
+                    });
+                }
+                break;
+            case "l_shape":
+                // L字の縦棒部分
+                for (let i = 0; i < Math.min(numCoins, 5); i++) { // 最大5個の縦棒
+                    generatedCoins.push({
+                        x: clusterBaseX,
+                        y: clusterBaseY + i * rowSpacing,
+                        radius: coinRadius,
+                        color: typeColor,
+                        value: typeValue
+                    });
+                }
+                // L字の横棒部分
+                for (let i = 1; i < Math.min(numCoins - generatedCoins.length, 5); i++) { // 残りのコインで横棒、最大5個
+                    generatedCoins.push({
+                        x: clusterBaseX + i * colSpacing,
+                        y: clusterBaseY + (Math.min(numCoins, 5) - 1) * rowSpacing,
+                        radius: coinRadius,
+                        color: typeColor,
+                        value: typeValue
+                    });
+                }
+                break;
+            case "zigzag":
+                for (let i = 0; i < numCoins; i++) {
+                    const zigOffset = (i % 2 === 0) ? 0 : colSpacing / 2; // 偶数行は通常、奇数行は少しずらす
+                    generatedCoins.push({
+                        x: clusterBaseX + i * colSpacing + zigOffset,
+                        y: clusterBaseY + i * rowSpacing,
+                        radius: coinRadius,
+                        color: typeColor,
+                        value: typeValue
+                    });
+                }
+                break;
+            // 他の形状もここに追加可能
+        }
+        return generatedCoins;
+    }
+
+    // 更新関数
+    function update() {
+        if (gameState !== "playing" || paused) return; // ゲームオーバー時または一時停止時は更新しない
+
+        // Check for power-up expiry
+        const currentTime = performance.now();
+        if (isPoweredUp && currentTime > powerUpEndTime) {
+            isPoweredUp = false;
+            console.log("Power-up ended.");
+        }
+
+        // 時間の更新
+        const deltaTime = (currentTime - lastTimeUpdate) / 1000; // 秒に変換
+        lastTimeUpdate = currentTime;
+        timeLeft -= deltaTime;
+
+        if (timeLeft <= 0) {
+            timeLeft = 0;
+            gameOver = true;
+            gameCleared = true; // 時間切れの場合はゲームクリアとする
+            gameState = "gameCleared"; // ゲームクリア状態に遷移
+            backgroundMusic.pause();
+            gameClearSound.currentTime = 0;
+            gameClearSound.play().catch(e => console.log("Game Clear Sound playback prevented:", e));
+            saveHighScore(score); // Save high score on game clear
+        }
+
+        // 画面揺れの更新
+        if (currentScreenShakeTime !== null) {
+            const elapsedTime = currentTime - currentScreenShakeTime;
+            if (elapsedTime >= screenShakeDuration) {
+                currentScreenShakeTime = null;
+                screenShakeDuration = 0;
+                screenShakeMagnitude = 0;
+            }
+        }
+
+        // プレイヤーの前の位置を保存 (衝突判定に使用)
+        let prevPlayerX = player.x;
+        let prevPlayerY = player.y;
+
+        player.velocityY += gravity;
+        player.y += player.velocityY;
+
+        const groundY = canvas.height - 100;
+        if (player.y + player.height >= groundY) {
+            player.y = groundY - player.height;
+            player.velocityY = 0;
+            if (!player.isOnGround) {
+                player.jumpCount = 0;
+            }
+            player.isOnGround = true;
+        } else {
+            player.isOnGround = false;
+        }
+
+        // スコアによるゲーム速度の調整
+        if (score >= lastSpeedIncreaseScore + speedIncreaseThreshold) {
+            player.speed *= speedIncreaseFactor;
+            lastSpeedIncreaseScore = score;
+        }
+
+        // プレイヤーのアニメーションフレームを更新
+        player.frameTimer++;
+        if (player.frameTimer >= player.frameRate) {
+            player.currentFrame = (player.currentFrame + 1) % player.animationFrames;
+            player.frameTimer = 0;
+        }
+
+        // Timed Star Coin Spawning
+        if (currentTime - lastStarCoinSpawnTime > 20000) { // Every 20 seconds
+            const starCoin = {
+                x: canvas.width + 50,
+                y: Math.random() * (canvas.height / 2 - 50) + 50, // Upper half of the canvas
+                radius: 10,
+                color: "purple",
+                value: 500
+            };
+            coins.push(starCoin);
+            lastStarCoinSpawnTime = currentTime;
+            console.log("Star coin spawned!");
+        }
+
+        // コインの生成 (for regular coins)
+        if (currentTime - lastCoinTime > coinSpawnInterval) {
+            let random = Math.random();
+            let selectedCoinType = null;
+            let cumulativeProbability = 0;
+
+            for (const type of coinTypes) {
+                cumulativeProbability += type.probability;
+                if (random < cumulativeProbability) {
+                    selectedCoinType = type;
+                    break;
+                }
+            }
+
+            if (selectedCoinType) {
+                const clusterSize = Math.floor(Math.random() * (selectedCoinType.maxClusterSize - selectedCoinType.minClusterSize + 1)) + selectedCoinType.minClusterSize;
+                const coinRadius = selectedCoinType.radius;
+                const rowSpacing = coinRadius * 2.5;
+                const colSpacing = coinRadius * 2.5;
+                const maxCols = 10; // Must match generateComplexCoinCluster
+
+                // コインが地面やプレイヤーの高さより下、または画面上部に生成されないように調整
+                const minClusterBaseYPos = 100 + coinRadius;
+                // Calculate the maximum possible Y offset for a coin within a cluster
+                const highestOffsetWithinCluster = (Math.ceil(clusterSize / maxCols) - 1) * rowSpacing;
+                // Ensure the lowest point of any coin is above the ground (canvas.height - 100)
+                // clusterBaseY + highestOffsetWithinCluster + coinRadius <= canvas.height - 100
+                // So, maxClusterBaseYPos = canvas.height - 100 - highestOffsetWithinCluster - coinRadius
+                const maxClusterBaseYPos = canvas.height - 100 - highestOffsetWithinCluster - coinRadius - 1; // Subtract 1 for strict 'above' ground
+
+                let clusterBaseY = Math.random() * (maxClusterBaseYPos - minClusterBaseYPos) + minClusterBaseYPos;
+                if (maxClusterBaseYPos < minClusterBaseYPos) { // 範囲が不正な場合はデフォルト値を設定
+                    clusterBaseY = minClusterBaseYPos;
+                }
+
+                const clusterBaseX = canvas.width + coinRadius; // キャンバスの右端の外から生成
+
+                // 形状をランダムに選択 (staircaseを削除)
+                const shapes = ["grid", "l_shape", "zigzag"];
+                const randomShape = shapes[Math.floor(Math.random() * shapes.length)];
+
+                const newCoins = generateComplexCoinCluster(randomShape, clusterBaseX, clusterBaseY, coinRadius, clusterSize, selectedCoinType.color, selectedCoinType.value, rowSpacing, colSpacing);
+                coins.push(...newCoins);
+            }
+            lastCoinTime = currentTime;
+        }
+
+        // コインの移動とプレイヤーとの衝突判定
+        for (let i = coins.length - 1; i >= 0; i--) {
+            const coin = coins[i];
+            coin.x -= player.speed;
+
+            if (coin.x + coin.radius < 0) {
+                coins.splice(i, 1);
+                continue;
+            }
+
+            const playerCircle = {
+                x: player.x + player.width / 2,
+                y: player.y + player.height / 2,
+                radius: Math.min(player.width, player.height) / 2
+            };
+            if (checkCircleCollision(playerCircle, coin)) {
+                // Special logic for blue coins (star coins)
+                if (coin.color === "purple") {
+                    isPoweredUp = true;
+                    powerUpEndTime = currentTime + 7000; // 7-second power-up
+                    starCoinSound.currentTime = 0;
+                    starCoinSound.play();
+                    score += coin.value; // Star coin gives its value directly
+                    console.log("Star coin collected! Power-up activated!");
+                } else {
+                    // Apply score multiplier if powered up
+                    if (isPoweredUp) {
+                        score += coin.value * 3;
+                    } else {
+                        score += coin.value;
+                    }
+                    coinSound.currentTime = 0;
+                    coinSound.play();
+                }
+                activeCoinEffects.push({
+                    x: coin.x, y: coin.y, radius: coin.radius, color: coin.color,
+                    startTime: currentTime, duration: 300
+                });
+                coins.splice(i, 1);
+            }
+        }
+
+        // 障害物の生成
+        if (currentTime - lastObstacleTime > obstacleSpawnInterval) {
+            let obstacleWidth, obstacleHeight;
+            let newObstacle = {};
+
+            let random = Math.random();
+            let selectedObstacleType = null;
+            let cumulativeProbability = 0;
+            for (const type of obstacleTypes) {
+                cumulativeProbability += type.probability;
+                if (random < cumulativeProbability) {
+                    selectedObstacleType = type;
+                    break;
+                }
+            }
+            if (!selectedObstacleType) selectedObstacleType = obstacleTypes[0]; // Fallback if no type selected
+
+            newObstacle.type = selectedObstacleType.type; // Add type property for drawing logic
+            newObstacle.color = selectedObstacleType.color;
+            newObstacle.isPlatform = selectedObstacleType.isPlatform;
+
+            const groundY = canvas.height - 100;
+
+            if (newObstacle.type === "triangle") {
+                // 三角ブロックのサイズをコイン程度に縮小 (20-30ピクセル程度)
+                obstacleWidth = 20 + Math.random() * 10; // 20-30 wide
+                obstacleHeight = 20 + Math.random() * 10; // 20-30 high
+                newObstacle.width = obstacleWidth;
+                newObstacle.height = obstacleHeight;
+                // 地面から上向きに生成
+                newObstacle.y = groundY - newObstacle.height;
+                newObstacle.pointDown = false; // すべて上向き
+            } else if (newObstacle.isPlatform) {
+                obstacleWidth = 60 + Math.random() * 80;
+                obstacleHeight = 20;
+                const minAirY = canvas.height - 100 - player.height - 30;
+                const maxAirY = canvas.height - 100 - player.height - 150;
+                newObstacle.y = Math.random() * (minAirY - maxAirY) + maxAirY;
+            } else { // ground obstacle
+                obstacleWidth = 30 + Math.random() * 50;
+                obstacleHeight = 30 + Math.random() * 70;
+                newObstacle.y = groundY - obstacleHeight;
+            }
+
+            newObstacle.x = canvas.width + obstacleWidth; // Generate off-screen to the right
+            newObstacle.width = obstacleWidth;
+            newObstacle.height = obstacleHeight;
+
+            obstacles.push(newObstacle);
+            lastObstacleTime = currentTime;
+        }
+
+        // 障害物の移動とプレイヤーとの衝突判定
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+            const obstacle = obstacles[i];
+            obstacle.x -= player.speed;
+
+            if (obstacle.x + obstacle.width < 0) {
+                obstacles.splice(i, 1);
+                continue;
+            }
+
+            // プレイヤーと障害物の広範囲な衝突判定 (Rect-Rect)
+            if (checkRectCollision(player, obstacle)) {
+                if (obstacle.type === "triangle") {
+                    // 広範囲な衝突があった場合のみ、詳細な点と三角形の衝突判定を行う
+                    const playerCenterX = player.x + player.width / 2;
+                    const playerCenterY = player.y + player.height / 2;
+
+                    // 三角形の頂点座標を計算 (地面から上向き)
+                    const v1x = obstacle.x;
+                    const v1y = obstacle.y + obstacle.height;
+                    const v2x = obstacle.x + obstacle.width;
+                    const v2y = obstacle.y + obstacle.height;
+                    const v3x = obstacle.x + obstacle.width / 2;
+                    const v3y = obstacle.y; // Apex at the top
+
+                    if (isPointInTriangle(playerCenterX, playerCenterY, v1x, v1y, v2x, v2y, v3x, v3y)) {
+                        // If powered up, player ignores collision with regular obstacles
+                        if (isPoweredUp) {
+                            // No life loss for triangles if powered up
+                            obstacles.splice(i, 1); // Remove obstacle if powered up
+                            continue; // Skip rest of collision logic for this obstacle
+                        } else {
+                            lives--; // ライフを減らす
+                            screenShakeDuration = 200; // 画面揺れ持続時間
+                            screenShakeMagnitude = 5; // 画面揺れの強さ
+                            currentScreenShakeTime = currentTime; // 画面揺れ開始時間
+                            if (lives <= 0) {
+                                gameOver = true;
+                                gameCleared = false; // 衝突によるゲームオーバーなのでクリアではない
+                                gameState = "gameOver"; // ゲームオーバー状態に遷移
+                                backgroundMusic.pause();
+                                gameOverSound.currentTime = 0;
+                                gameOverSound.play().catch(e => console.log("Game Over Sound playback prevented:", e));
+                                saveHighScore(score); // Save high score on game over
+                            } else {
+                                // ライフが残っている場合、プレイヤーを初期位置に戻す
+                                player.x = canvas.width / 4;
+                                player.y = canvas.height - 100 - 50;
+                                player.velocityY = 0;
+                                player.jumpCount = 0;
+                                // obstacles.splice(i, 1); // REMOVED: triangular spikes now remain on screen
+                            }
+                        }
+                    }
+                } else { // Rectangular obstacles (ground or air platform)
+                    // If powered up, player ignores collision with regular obstacles
+                    if (isPoweredUp) {
+                        obstacles.splice(i, 1); // Remove obstacle if powered up
+                        continue; // Skip rest of collision logic for this obstacle
+                    }
+
+                    const wasAbove = prevPlayerY + player.height <= obstacle.y;
+                    const isFalling = player.velocityY >= 0;
+
+                    if (wasAbove && isFalling) {
+                        player.y = obstacle.y - player.height;
+                        player.velocityY = 0;
+                        player.isOnGround = true;
+                        player.jumpCount = 0;
+                    } else {
+                        lives--; // ライフを減らす
+                        screenShakeDuration = 200; // 画面揺れ持続時間
+                        screenShakeMagnitude = 5; // 画面揺れの強さ
+                        currentScreenShakeTime = currentTime; // 画面揺れ開始時間
+                        if (lives <= 0) {
+                            gameOver = true;
+                            gameCleared = false; // 衝突によるゲームオーバーなのでクリアではない
+                            gameState = "gameOver"; // ゲームオーバー状態に遷移
+                            backgroundMusic.pause();
+                            gameOverSound.currentTime = 0;
+                            gameOverSound.play().catch(e => console.log("Game Over Sound playback prevented:", e));
+                            saveHighScore(score); // Save high score on game over
+                        }
+                        else {
+                            // ライフが残っている場合、プレイヤーを初期位置に戻す
+                            player.x = canvas.width / 4;
+                            player.y = canvas.height - 100 - 50;
+                            player.velocityY = 0;
+                            player.jumpCount = 0;
+                            obstacles.splice(i, 1); // 衝突した障害物を除去
+                        }
+                    }
+                }
+            }
+        }
+
+        // コインエフェクトの更新
+        for (let i = activeCoinEffects.length - 1; i >= 0; i--) {
+            const effect = activeCoinEffects[i];
+            const elapsedTime = currentTime - effect.startTime;
+            const progress = elapsedTime / effect.duration;
+
+            if (progress >= 1) {
+                activeCoinEffects.splice(i, 1);
+            } else {
+                effect.currentRadius = effect.radius * (1 + progress * 0.5);
+                effect.opacity = 1 - progress;
+            }
+        }
+    }
+
+    // プレイヤーを描画する関数
+    function drawPlayer() {
+        if (imageLoaded) {
+            ctx.drawImage(
+                player.spriteSheet,
+                player.currentFrame * player.frameWidth,
+                0,
+                player.frameWidth,
+                player.frameHeight,
+                player.x,
+                player.y,
+                player.width,
+                player.height
+            );
+        } else {
+            ctx.fillStyle = "blue";
+            ctx.fillRect(player.x, player.y, player.width, player.height);
+        }
+        // Indicate power-up state visually
+        if (isPoweredUp) {
+            ctx.strokeStyle = "yellow";
+            ctx.lineWidth = 3;
+            ctx.strokeRect(player.x, player.y, player.width, player.height);
+        }
+    }
+
+    // 地面を描画する関数
+    function drawGround() {
+        ctx.fillStyle = "green";
+        ctx.fillRect(0, canvas.height - 100, canvas.width, 100);
+    }
+
+    // コインを描画する関数
+    function drawCoins() {
+        coins.forEach(coin => {
+            ctx.fillStyle = coin.color;
+            if (coin.color === 'purple') { // Draw star for purple coins
+                ctx.save(); // Save the current canvas state
+                ctx.shadowBlur = 15; // Set blur for glow effect
+                ctx.shadowColor = 'purple'; // Set glow color
+
+                const numPoints = 5; // 5-pointed star
+                const outerRadius = coin.radius * 1.5; // Make star slightly larger
+                const innerRadius = coin.radius * 0.7; // Inner radius for star points
+
+                ctx.beginPath();
+                for (let i = 0; i < numPoints * 2; i++) {
+                    const radius = i % 2 === 0 ? outerRadius : innerRadius;
+                    const angle = Math.PI / numPoints * i - Math.PI / 2; // Start from top
+
+                    const x = coin.x + Math.cos(angle) * radius;
+                    const y = coin.y + Math.sin(angle) * radius;
+
+                    if (i === 0) {
+                        ctx.moveTo(x, y);
+                    } else {
+                        ctx.lineTo(x, y);
+                    }
+                }
+                ctx.closePath();
+                ctx.fill();
+                ctx.restore(); // Restore canvas state to remove shadow for other elements
+            } else { // Draw circle for other coins
+                ctx.beginPath();
+                ctx.arc(coin.x, coin.y, coin.radius, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        });
+    }
+
+    // 障害物を描画する関数
+    function drawObstacles() {
+        obstacles.forEach(obstacle => {
+            ctx.fillStyle = obstacle.color;
+            if (obstacle.type === "triangle") {
+                ctx.beginPath();
+                // 三角形は常に地面から上向き
+                ctx.moveTo(obstacle.x, obstacle.y + obstacle.height); // 左下
+                ctx.lineTo(obstacle.x + obstacle.width, obstacle.y + obstacle.height); // 右下
+                ctx.lineTo(obstacle.x + obstacle.width / 2, obstacle.y); // 上中央
+                ctx.closePath();
+                ctx.fill();
+            } else { // Rectangular obstacles (ground or air platform)
+                ctx.fillRect(obstacle.x, obstacle.y, obstacle.width, obstacle.height);
+            }
+        });
+    }
+
+    // コインエフェクトを描画する関数
+    function drawCoinEffects() {
+        activeCoinEffects.forEach(effect => {
+            ctx.save();
+            ctx.globalAlpha = effect.opacity;
+            ctx.fillStyle = effect.color;
+            ctx.beginPath();
+            ctx.arc(effect.x, effect.y, effect.currentRadius, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+        });
+    }
+
+    // ライフを描画する関数
+    function drawLives() {
+        ctx.fillStyle = "red";
+        ctx.font = "24px Arial";
+        let heartIcon = "❤️"; // ハートの絵文字
+        const iconWidth = 25; // アイコンの推定幅
+        const spacing = 5;
+        const startX = canvas.width - (iconWidth + spacing) * lives - 10; // 右端から描画
+
+        for (let i = 0; i < lives; i++) {
+            ctx.fillText(heartIcon, startX + i * (iconWidth + spacing), 30);
+        }
+    }
+
+    // 一時停止ボタンを描画する関数
+    function drawPauseButton() {
+        if (gameState === "playing") {
+            ctx.fillStyle = "#555";
+            ctx.fillRect(pauseButton.x, pauseButton.y, pauseButton.width, pauseButton.height);
+            ctx.fillStyle = "white";
+            ctx.font = "20px Arial";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(paused ? "RESUME" : "PAUSE", pauseButton.x + pauseButton.width / 2, pauseButton.y + pauseButton.height / 2);
+            ctx.textBaseline = "alphabetic"; // Reset to default
+            ctx.textAlign = "left"; // Reset to default
+        }
+        if (paused) {
+            ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = "white";
+            ctx.font = "48px Arial";
+            ctx.textAlign = "center";
+            ctx.fillText("PAUSED", canvas.width / 2, canvas.height / 2);
+            ctx.font = "24px Arial";
+            ctx.fillText("Press Enter to Resume", canvas.width / 2, canvas.height / 2 + 50);
+            ctx.textAlign = "left"; // Reset to default
+        }
+    }
+
+    // スコアを表示する関数
+    function drawScore() {
+        ctx.fillStyle = "black";
+        ctx.font = "24px Arial";
+        ctx.fillText(`Score: ${score}`, 10, 30);
+        ctx.fillText(`High Score: ${highScore}`, 10, 60);
+        ctx.fillText(`Speed: ${player.speed.toFixed(1)}`, 10, 90);
+        const minutes = Math.floor(timeLeft / 60);
+        const seconds = Math.floor(timeLeft % 60).toString().padStart(2, '0');
+        ctx.fillText(`Time: ${minutes}:${seconds}`, 10, 120);
+
+        if (isPoweredUp) {
+            ctx.fillStyle = "yellow";
+            ctx.fillText("POWER-UP!", 10, 150);
+        }
+    }
+
+    // ルール説明画面を描画する関数
+    function drawRulesScreen() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height); // キャンバスをクリア
+        ctx.fillStyle = "#333";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.fillStyle = "white";
+        ctx.font = "40px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText("Platformer Game", canvas.width / 2, canvas.height / 2 - 100);
+
+        ctx.font = "20px Arial";
+        ctx.fillText("ルール:", canvas.width / 2, canvas.height / 2 - 40);
+        ctx.fillText("・SPACEキーでジャンプ！2段ジャンプも可能。", canvas.width / 2, canvas.height / 2 - 10);
+        ctx.fillText("・障害物に当たるとライフが1減り、0でゲームオーバー。", canvas.width / 2, canvas.height / 2 + 20);
+        ctx.fillText("・コインを集めてスコアアップ！", canvas.width / 2, canvas.height / 2 + 50);
+        ctx.fillText("・2分間生き残ってゲームクリアを目指せ！", canvas.width / 2, canvas.height / 2 + 80);
+        ctx.fillText("・紫色の星コインを取ると7秒間無敵！", canvas.width / 2, canvas.height / 2 + 110);
+        ctx.fillText(`・ハイスコア: ${highScore}`, canvas.width / 2, canvas.height / 2 + 140);
+
+        ctx.font = "28px Arial";
+        ctx.fillText("Press ENTER to Start or TAP to Start", canvas.width / 2, canvas.height / 2 + 210); // タップによる開始も追加
+    }
+
+    // 描画関数
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height); // キャンバスをクリア
+
+        // 画面揺れがアクティブな場合、キャンバスをずらす
+        if (screenShakeMagnitude > 0 && currentScreenShakeTime !== null) {
+            ctx.save(); // 現在のキャンバスの状態を保存
+            const offsetX = Math.random() * screenShakeMagnitude * 2 - screenShakeMagnitude; // -Magnitudeから+Magnitudeの範囲でランダムなXオフセット
+            const offsetY = Math.random() * screenShakeMagnitude * 2 - screenShakeMagnitude; // -Magnitudeから+Magnitudeの範囲でランダムなYオフset
+            ctx.translate(offsetX, offsetY);
+        }
+
+        if (gameState === "start_screen") {
+            drawRulesScreen();
+        } else if (gameState === "playing") {
+            drawGround();
+            drawCoins();
+            drawObstacles();
+            drawPlayer();
+            drawCoinEffects();
+            drawScore();
+            drawLives(); // ライフの表示を追加
+            drawPauseButton(); // 一時停止ボタンの描画を追加
+        } else if (gameState === "gameOver" || gameState === "gameCleared") {
+            ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            ctx.fillStyle = "white";
+            ctx.font = "48px Arial";
+            ctx.textAlign = "center";
+
+            if (gameCleared) {
+                ctx.fillText("GAME CLEAR!", canvas.width / 2, canvas.height / 2 - 40);
+                ctx.font = "30px Arial";
+                ctx.fillText(`Final Score: ${score}`, canvas.width / 2, canvas.height / 2 + 10);
+                ctx.font = "24px Arial";
+                ctx.fillText(`High Score: ${highScore}`, canvas.width / 2, canvas.height / 2 + 40);
+                ctx.fillText("Press SPACE to Play Again", canvas.width / 2, canvas.height / 2 + 80);
+            } else { // gameOver
+                ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2 - 20);
+                ctx.font = "24px Arial";
+                ctx.fillText(`Final Score: ${score}`, canvas.width / 2, canvas.height / 2 + 10);
+                ctx.fillText(`High Score: ${highScore}`, canvas.width / 2, canvas.height / 2 + 40);
+                ctx.fillText("Press SPACE to Restart", canvas.width / 2, canvas.height / 2 + 70);
+            }
+        }
+
+        // 画面揺れがアクティブだった場合、キャンバスの状態を元に戻す
+        if (screenShakeMagnitude > 0 && currentScreenShakeTime !== null) {
+            ctx.restore();
+        }
+    }
+
+    // ゲームループ
+    function gameLoop() {
+        update();
+        draw();
+
+        requestAnimationFrame(gameLoop);
+    }
+
+    // ゲームを開始（BGMの自動再生はEnterキー押下時）
+    gameLoop();
+</script>
+</body>
+</html>
